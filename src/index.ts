@@ -9,6 +9,7 @@ import { z } from "zod";
 
 import {
   AuthorizationError,
+  assertSessionOwner,
   createTokenVerifier,
   requirePermission,
   type AccessContext,
@@ -570,7 +571,7 @@ function createServer(access: AccessContext) {
       },
     },
     async ({ approvalRequestId }) => {
-      requirePermission(access, "approvals_submit");
+      requirePermission(access, "approvals_decide");
 
       const request = await fetchApprovalRequest(finance, approvalRequestId);
 
@@ -609,7 +610,7 @@ function createServer(access: AccessContext) {
       },
     },
     async ({ approvalRequestId, reason }) => {
-      requirePermission(access, "approvals_submit");
+      requirePermission(access, "approvals_decide");
 
       const request = await fetchApprovalRequest(finance, approvalRequestId);
 
@@ -672,8 +673,10 @@ async function authenticateRequest(
       return null;
     }
 
+    // eslint-disable-next-line no-console
+    console.error("Unexpected authentication failure:", error);
     response.status(500).json({
-      error: error instanceof Error ? error.message : "Unknown authentication failure.",
+      error: "Authentication failed.",
     });
     return null;
   }
@@ -720,7 +723,12 @@ app.post("/mcp", async (request, response) => {
     let transport: StreamableHTTPServerTransport | undefined;
 
     if (sessionId) {
-      transport = transports.get(sessionId)?.transport;
+      const session = transports.get(sessionId);
+
+      if (session) {
+        assertSessionOwner(session.access.userId, access.userId);
+        transport = session.transport;
+      }
     } else if (isInitializeRequest(request.body)) {
       const server = createServer(access);
       transport = new StreamableHTTPServerTransport({
@@ -749,8 +757,10 @@ app.post("/mcp", async (request, response) => {
 
     await transport.handleRequest(request, response, request.body);
   } catch (error) {
+    // eslint-disable-next-line no-console
+    console.error("MCP request handling failed:", error);
     response.status(500).json({
-      error: error instanceof Error ? error.message : "Unknown MCP server error.",
+      error: "Internal MCP server error.",
     });
   }
 });
@@ -776,6 +786,16 @@ app.get("/mcp", async (request, response) => {
     return;
   }
 
+  try {
+    assertSessionOwner(session.access.userId, access.userId);
+  } catch (error) {
+    if (error instanceof AuthorizationError) {
+      unauthorized(response, error);
+      return;
+    }
+    throw error;
+  }
+
   await session.transport.handleRequest(request, response);
 });
 
@@ -798,6 +818,16 @@ app.delete("/mcp", async (request, response) => {
   if (!session) {
     response.status(404).send("Unknown MCP session.");
     return;
+  }
+
+  try {
+    assertSessionOwner(session.access.userId, access.userId);
+  } catch (error) {
+    if (error instanceof AuthorizationError) {
+      unauthorized(response, error);
+      return;
+    }
+    throw error;
   }
 
   await session.transport.handleRequest(request, response);

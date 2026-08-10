@@ -81,6 +81,53 @@ export class AuthorizationError extends Error {
   }
 }
 
+/**
+ * Map an arbitrary thrown value from token verification into an
+ * AuthorizationError with the correct HTTP status.
+ *
+ * jose raises typed errors whose `code` starts with `ERR_JW` for any
+ * token-level problem (bad signature, expiry, malformed header, failed
+ * claim validation). Those are the caller's fault -> 401. Anything else
+ * (e.g. the JWKS endpoint being unreachable) is the server's fault ->
+ * 503. In neither case do we surface the raw error message to the
+ * caller, to avoid leaking verifier internals.
+ */
+export function toAuthorizationError(error: unknown): AuthorizationError {
+  if (error instanceof AuthorizationError) {
+    return error;
+  }
+
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? String((error as { code: unknown }).code)
+      : "";
+
+  if (code.startsWith("ERR_JW") || code.startsWith("ERR_JOSE")) {
+    return new AuthorizationError("Invalid or expired token.", 401);
+  }
+
+  return new AuthorizationError("Unable to verify token.", 503);
+}
+
+/**
+ * A Streamable HTTP session's tools execute against the token captured at
+ * initialize time. Re-authentication on later requests proves the caller
+ * holds *a* valid token, but not that it is the *same* user who opened the
+ * session. Without this check, any caller who learns a session id can drive
+ * another user's session (confused-deputy / cross-user access).
+ */
+export function assertSessionOwner(
+  sessionUserId: string,
+  requestUserId: string,
+): void {
+  if (sessionUserId !== requestUserId) {
+    throw new AuthorizationError(
+      "Session does not belong to the authenticated user.",
+      403,
+    );
+  }
+}
+
 export function createTokenVerifier(config: FinanceContextConfig) {
   const jwks = createRemoteJWKSet(new URL(config.jwksUrl));
 
@@ -97,12 +144,18 @@ export function createTokenVerifier(config: FinanceContextConfig) {
       throw new AuthorizationError("Missing bearer token.");
     }
 
-    const { payload } = await jwtVerify(token, jwks, {
-      ...(config.expectedAudience
-        ? { audience: config.expectedAudience }
-        : {}),
-      issuer: config.authorizationServerIssuer,
-    });
+    let payload: JWTPayload;
+
+    try {
+      ({ payload } = await jwtVerify(token, jwks, {
+        ...(config.expectedAudience
+          ? { audience: config.expectedAudience }
+          : {}),
+        issuer: config.authorizationServerIssuer,
+      }));
+    } catch (error) {
+      throw toAuthorizationError(error);
+    }
 
     if (!payload.sub) {
       throw new AuthorizationError("Token is missing a subject claim.");
@@ -120,14 +173,18 @@ export function createTokenVerifier(config: FinanceContextConfig) {
   };
 }
 
+/**
+ * Fail closed. Read-only tools never call this, so absent permission claims
+ * still allow reads (matching the documented "default read-capable" posture),
+ * but every write/approve tool must present an explicit permission. The old
+ * behavior treated an empty permission set as "allow everything", which meant
+ * a token carrying no claims could approve its own pending changes and defeat
+ * the human-in-the-loop entirely.
+ */
 export function requirePermission(
   access: AccessContext,
   permission: string,
 ): void {
-  if (access.permissions.size === 0) {
-    return;
-  }
-
   if (!access.permissions.has(permission)) {
     throw new AuthorizationError(
       `Token is missing required permission ${permission}.`,
