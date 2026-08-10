@@ -10,9 +10,22 @@ Extracted from the Lumi codebase; table names (`lumi_*`) reflect the production 
 
 Layered on top:
 - OAuth protected-resource metadata (`/.well-known/oauth-protected-resource`) for MCP client discovery
-- Permission claims enforced when present (default read-capable when absent)
+- Permission claims enforced on every write and approval tool — **fail-closed**: a token with no permission claims can read but cannot write or approve
 - DNS-rebinding protection via a host allowlist when binding publicly
 - An activity log (`list_recent_activity`) so tool usage is auditable
+
+### Permission model
+
+Read tools require only a valid user token. Write and decision tools require an explicit permission claim on the JWT (`permissions`, `app_metadata.permissions`, or `user_metadata.permissions`):
+
+| Permission | Gates |
+|---|---|
+| `memory_write` | `remember_financial_preference`, `forget_financial_memory` |
+| `rules_draft` | `create_rule_draft` |
+| `approvals_submit` | `submit_approval_request` |
+| `approvals_decide` | `approve_pending_change`, `reject_pending_change` |
+
+`approvals_submit` and `approvals_decide` are **deliberately separate**: an agent token should carry `approvals_submit` (propose) but never `approvals_decide` (dispose). The decision tools exist so a *human-held* token — not the agent — can accept or reject. Grant `approvals_decide` only to a principal you trust to be the human in the loop. If you previously ran with tokens that carried no permission claims, writes now fail closed until you add the claims above.
 
 ## Tool surface (19 tools)
 
@@ -25,7 +38,7 @@ Layered on top:
 | **Human approval** | `submit_approval_request` · `approve_pending_change` · `reject_pending_change` |
 | **Audit** | `list_recent_activity` |
 
-The write path is deliberately indirect: agents *draft* rules and *preview* their impact, but changes land only through an explicit approval request a human accepts or rejects. Agents propose; people dispose.
+The write path is deliberately indirect: agents *draft* rules and *preview* their impact, then *submit* an approval request. The request only takes effect when it is approved through `approve_pending_change`, which requires the separate `approvals_decide` permission — so an agent holding only `approvals_submit` cannot approve its own change. Agents propose; a human-held token disposes.
 
 ## Stack
 
@@ -42,5 +55,6 @@ cp .env.example .env    # Supabase URL + publishable key
 npm install
 npm run dev             # tsx watch
 npm run check           # typecheck
+npm test                # unit tests (node:test via tsx)
 npm run build && npm start
 ```
