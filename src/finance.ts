@@ -177,6 +177,19 @@ export function createFinanceDataContext(
   };
 }
 
+/**
+ * The free-text `query` is interpolated into a PostgREST `.or(...)` filter
+ * string. PostgREST parses commas as logical separators and
+ * parentheses/backslashes/quotes as grammar, so raw user input can inject
+ * additional filter conditions. RLS bounds the blast radius to the caller's
+ * own rows, but a crafted value can still alter which of the user's rows
+ * return or break the query. We strip the filter metacharacters and the
+ * `ilike` wildcards, leaving a literal substring match.
+ */
+export function sanitizePostgrestLike(value: string): string {
+  return value.replace(/[,()\\"'%*]/g, " ").trim();
+}
+
 function applyTransactionMatcher(
   transaction: TransactionRow,
   matcher: RuleMatcher,
@@ -286,10 +299,13 @@ export async function searchTransactions(
   }
 
   if (input.query) {
-    const escaped = input.query.replaceAll(",", " ");
-    query = query.or(
-      `raw_description.ilike.%${escaped}%,clean_name.ilike.%${escaped}%,teller_counterparty_name.ilike.%${escaped}%`,
-    );
+    const escaped = sanitizePostgrestLike(input.query);
+
+    if (escaped) {
+      query = query.or(
+        `raw_description.ilike.%${escaped}%,clean_name.ilike.%${escaped}%,teller_counterparty_name.ilike.%${escaped}%`,
+      );
+    }
   }
 
   return (await unwrap<TransactionRow[]>(query)) ?? [];
